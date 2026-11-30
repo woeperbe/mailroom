@@ -1,0 +1,7 @@
+# Which authenticated login may use which envelope sender:
+# a mailbox may send as itself and as every alias that delivers to it.
+hosts = 127.0.0.1
+user = {{DB_MAIL_USER}}
+password = {{DB_MAIL_PASS}}
+dbname = {{DB_NAME}}
+query = SELECT username FROM mailbox WHERE username='%s' AND active=1 UNION SELECT REPLACE(goto, ' ', '') FROM alias WHERE address='%s' AND active=1

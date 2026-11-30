@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  mailroom-archive-store - called by Postfix (transport "archive", user mailarchive)
+#  for every message that passes through Mailroom. Saves the message unchanged as
+#  one text file (.eml, RFC 5322) in the archive folder. The nightly backup zips
+#  the folder onto the NAS and then empties it.
+#
+#  Exit code 75 (temporary failure) makes Postfix keep the copy in the queue and
+#  try again later, so nothing is lost when the folder is briefly unavailable.
+# =============================================================================
+umask 027
+SPOOL=/var/lib/mailroom/archive/spool
+id=${1:-x}; id=${id//[^A-Za-z0-9]/}
+[[ -d $SPOOL && -w $SPOOL ]] || exit 75
+name=$(date +%Y%m%d-%H%M%S)-${id:-x}-$$
+tmp=$SPOOL/.$name.tmp
+if ! cat > "$tmp"; then rm -f "$tmp"; exit 75; fi
+# the nightly backup may have just moved the folder away: then write it again later
+mv -n "$tmp" "$SPOOL/$name.eml" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; exit 75; }
+[[ -e $SPOOL/$name.eml ]] || exit 75
+exit 0

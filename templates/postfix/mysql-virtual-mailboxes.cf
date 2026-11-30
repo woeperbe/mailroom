@@ -1,0 +1,5 @@
+hosts = 127.0.0.1
+user = {{DB_MAIL_USER}}
+password = {{DB_MAIL_PASS}}
+dbname = {{DB_NAME}}
+query = SELECT 1 FROM mailbox m JOIN domain d ON d.domain=m.domain WHERE m.username='%s' AND m.active=1 AND d.active=1

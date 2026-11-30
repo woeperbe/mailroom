@@ -1,0 +1,8 @@
+# Shared domains (send connector 2): for an address that is NOT a mailbox or alias on
+# Mailroom, first ask the LAN server (Exchange) whether it exists. Unknown addresses are
+# then refused right away instead of bounced later (no "backscatter" to forged senders).
+hosts = 127.0.0.1
+user = {{DB_MAIL_USER}}
+password = {{DB_MAIL_PASS}}
+dbname = {{DB_NAME}}
+query = SELECT 'reject_unverified_recipient' FROM domain d WHERE INSTR('%s', '@') > 0 AND d.domain = SUBSTRING_INDEX('%s', '@', -1) AND d.lan_shared = 1 AND d.active = 1 AND NOT EXISTS (SELECT 1 FROM mailbox m WHERE m.username = '%s' AND m.active = 1) AND NOT EXISTS (SELECT 1 FROM alias a WHERE a.address = '%s' AND a.active = 1)

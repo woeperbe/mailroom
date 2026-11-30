@@ -1,0 +1,7 @@
+hosts = 127.0.0.1
+user = {{DB_MAIL_USER}}
+password = {{DB_MAIL_PASS}}
+dbname = {{DB_NAME}}
+# Domains whose mail is stored on Mailroom. A domain shared with the LAN server of
+# send connector 2 is a relay domain instead (see mysql-relay-domains.cf).
+query = SELECT 1 FROM domain WHERE domain='%s' AND active=1 AND lan_shared=0

@@ -1,0 +1,17 @@
+driver = mysql
+connect = host=127.0.0.1 dbname={{DB_NAME}} user={{DB_MAIL_USER}} password={{DB_MAIL_PASS}}
+default_pass_scheme = SHA512-CRYPT
+
+password_query = \
+  SELECT m.username AS user, m.password \
+    FROM mailbox m JOIN domain d ON d.domain = m.domain \
+   WHERE m.username = '%u' AND m.active = 1 AND d.active = 1
+
+user_query = \
+  SELECT CONCAT('/var/vmail/', m.domain, '/', m.local_part) AS home, \
+         {{VMAIL_UID}} AS uid, {{VMAIL_UID}} AS gid, \
+         CONCAT('*:bytes=', m.quota) AS quota_rule \
+    FROM mailbox m JOIN domain d ON d.domain = m.domain \
+   WHERE m.username = '%u' AND m.active = 1 AND d.active = 1
+
+iterate_query = SELECT username AS user FROM mailbox WHERE active = 1

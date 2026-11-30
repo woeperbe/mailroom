@@ -1,0 +1,970 @@
+#!/usr/bin/env bash
+# mailroomctl - privileged helper for the Mailroom admin panel.
+# The web panel (www-data) may run ONLY this script through sudo. Every
+# argument is validated strictly before anything is executed.
+set -Eeuo pipefail
+umask 027
+
+CONF=/etc/mailroom/mailroom.env
+# shellcheck disable=SC1090
+[[ -r $CONF ]] && source "$CONF"
+HOSTNAME_FQDN=${MAIL_HOSTNAME:-$(hostname -f)}
+DKIM_DIR=/var/lib/rspamd/dkim
+SELECTOR_MAP=/etc/rspamd/dkim_selectors.map
+VMAIL=/var/vmail
+WEB_SVC=apache2
+SERVICES=(postfix dovecot mysql rspamd redis-server sogo memcached "$WEB_SVC" "php${PHP_VERSION:-}-fpm" fail2ban)
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+valid_domain() {
+  [[ ${#1} -le 253 && $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]
+}
+
+# Mail from your own relay was already accepted by the relay: if Rspamd refused it here,
+# the relay would send a bounce to the (usually forged) sender. Postfix names the relay port
+# "mailroom-relay-in" for Rspamd, and this Rspamd setting turns "refuse" into "Junk" for it.
+relay_in_settings() {
+  local f=/etc/rspamd/local.d/settings.conf
+  if [[ -f $f ]] && ! grep -q 'managed by Mailroom' "$f"; then
+    echo "NOTE: $f exists and was not written by Mailroom - not changed" >&2; return 0
+  fi
+  cat > "$f" <<'EOF2'
+# managed by Mailroom - do not edit (rewritten by the admin panel and update.sh)
+# Mail that arrives through your own relay server was already accepted by the relay.
+# Refusing it here would make the relay send a bounce to the (usually forged) sender,
+# so spam from the relay is never refused: it gets the spam header and goes to Junk.
+mailroom_relay_in {
+  priority = high;
+  request_header = {
+    "MTA-Name" = "^mailroom-relay-in$";
+  }
+  apply {
+    actions {
+      reject = null;   # never refuse: above the "add header" level it goes to Junk
+    }
+  }
+}
+EOF2
+  chmod 0644 "$f"
+}
+valid_local() {
+  [[ ${#1} -le 64 && $1 =~ ^[a-z0-9]([a-z0-9._+-]*[a-z0-9])?$ && $1 != *..* ]]
+}
+valid_host() {
+  [[ ${#1} -le 253 && ( $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ || $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ) ]]
+}
+valid_selector() {
+  [[ $1 =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
+}
+
+rspamd_owner() { stat -c %U /var/lib/rspamd 2>/dev/null || echo _rspamd; }
+
+set_selector() { # domain selector
+  touch "$SELECTOR_MAP"
+  local tmp; tmp=$(mktemp)
+  grep -v -E "^${1//./\\.}[[:space:]]" "$SELECTOR_MAP" > "$tmp" || true
+  echo "$1 $2" >> "$tmp"
+  install -m 0644 "$tmp" "$SELECTOR_MAP"; rm -f "$tmp"
+}
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+
+  dkim-gen) # domain [selector] [bits]
+    d=${1:-}; s=${2:-mail}; bits=${3:-2048}
+    valid_domain "$d" || die "invalid domain"
+    valid_selector "$s" || die "invalid selector"
+    [[ $bits == 1024 || $bits == 2048 ]] || die "bits must be 1024 or 2048"
+    install -d -m 0750 -o "$(rspamd_owner)" -g "$(rspamd_owner)" "$DKIM_DIR"
+    key="$DKIM_DIR/$d.$s.key"; txt="$DKIM_DIR/$d.$s.txt"
+    rspamadm dkim_keygen -b "$bits" -s "$s" -d "$d" -k "$key" > "$txt"
+    chown "$(rspamd_owner)":"$(rspamd_owner)" "$key" "$txt"
+    chmod 0640 "$key"; chmod 0644 "$txt"
+    set_selector "$d" "$s"
+    systemctl reload rspamd || systemctl restart rspamd
+    echo "OK"
+    ;;
+
+  dkim-show) # domain [selector]  -> prints "v=DKIM1; k=rsa; p=..."
+    d=${1:-}; s=${2:-mail}
+    valid_domain "$d" || die "invalid domain"
+    valid_selector "$s" || die "invalid selector"
+    txt="$DKIM_DIR/$d.$s.txt"
+    [[ -f $txt ]] || { echo "NONE"; exit 0; }
+    grep -o '"[^"]*"' "$txt" | tr -d '"\n' | sed 's/  */ /g'
+    echo
+    ;;
+
+  dkim-delete) # domain [selector]
+    d=${1:-}; s=${2:-mail}
+    valid_domain "$d" || die "invalid domain"
+    valid_selector "$s" || die "invalid selector"
+    rm -f "$DKIM_DIR/$d.$s.key" "$DKIM_DIR/$d.$s.txt"
+    if [[ -f $SELECTOR_MAP ]]; then
+      sed -i -E "/^${d//./\\.}[[:space:]]/d" "$SELECTOR_MAP"
+    fi
+    systemctl reload rspamd || true
+    echo "OK"
+    ;;
+
+  mailbox-delete) # local domain  -> moves the maildir aside (not destroyed)
+    l=${1:-}; d=${2:-}
+    valid_local "$l" || die "invalid local part"
+    valid_domain "$d" || die "invalid domain"
+    src="$VMAIL/$d/$l"
+    if [[ -d $src ]]; then
+      install -d -m 0700 -o vmail -g vmail "$VMAIL/.deleted"
+      mv "$src" "$VMAIL/.deleted/${l}@${d}.$(date +%Y%m%d%H%M%S)"
+    fi
+    echo "OK"
+    ;;
+
+  domain-delete) # domain -> moves all maildirs of the domain aside
+    d=${1:-}
+    valid_domain "$d" || die "invalid domain"
+    src="$VMAIL/$d"
+    if [[ -d $src ]]; then
+      install -d -m 0700 -o vmail -g vmail "$VMAIL/.deleted"
+      mv "$src" "$VMAIL/.deleted/${d}.$(date +%Y%m%d%H%M%S)"
+    fi
+    "$0" dkim-delete "$d" >/dev/null 2>&1 || true
+    echo "OK"
+    ;;
+
+  mailbox-usage-all) # every mailbox: user<TAB>bytes<TAB>messages
+    doveadm -f tab quota get -A 2>/dev/null | awk -F'\t' '
+      NR==1 { for (i=1;i<=NF;i++) { h=tolower($i); if (h=="username") u=i; else if (h=="type") t=i; else if (h=="value") v=i }; next }
+      u && t && v { if ($t=="STORAGE") s[$u]=$v*1024; else if ($t=="MESSAGE") m[$u]=$v; seen[$u]=1 }
+      END { for (x in seen) printf "%s\t%d\t%d\n", x, s[x], m[x] }' || true
+    ;;
+
+  mailbox-usage) # local domain -> bytes used
+    l=${1:-}; d=${2:-}
+    valid_local "$l" || die "invalid local part"
+    valid_domain "$d" || die "invalid domain"
+    doveadm -f flow quota get -u "$l@$d" 2>/dev/null | awk '/Type=STORAGE/ {for(i=1;i<=NF;i++) if($i ~ /^Value=/){sub("Value=","",$i); print $i*1024; exit}}' || echo 0
+    ;;
+
+  status)
+    for s in "${SERVICES[@]}"; do
+      [[ $s == php-fpm ]] && continue
+      printf '%s %s\n' "$s" "$(systemctl is-active "$s" 2>/dev/null || true)"
+    done
+    ;;
+
+  restart) # service
+    s=${1:-}
+    ok=0; for x in "${SERVICES[@]}"; do [[ $x == "$s" ]] && ok=1; done
+    [[ $ok == 1 ]] || die "service not allowed"
+    systemctl restart "$s"
+    echo "OK"
+    ;;
+
+  relay-set) # host port starttls|tls|none [user]   - password on stdin (empty line = keep the stored one)
+    h=${1:-}; port=${2:-}; sec=${3:-}; user=${4:-}
+    valid_host "$h" || die "invalid smarthost address"
+    [[ $port =~ ^[0-9]{1,5}$ ]] && (( port >= 1 && port <= 65535 )) || die "invalid port"
+    [[ $sec =~ ^(starttls|tls|none)$ ]] || die "invalid security mode"
+    [[ -z $user || ( ${#user} -le 255 && $user =~ ^[^[:space:]:]+$ ) ]] || die "invalid user name"
+    pw=""; IFS= read -r pw || true
+    pwfile=/etc/postfix/sasl_passwd
+    if [[ -n $user && -z $pw && -f $pwfile ]]; then
+      while read -r _key val; do
+        [[ ${val%%:*} == "$user" ]] && pw=${val#*:}
+      done < "$pwfile"
+    fi
+    [[ -n $user && -z $pw ]] && die "a password is required for user $user"
+    key="[$h]:$port"
+    if [[ -n $user ]]; then
+      ( umask 077; printf '%s %s:%s\n' "$key" "$user" "$pw" > "$pwfile" )
+      chmod 0600 "$pwfile"; postmap "hash:$pwfile"; chmod 0600 "$pwfile.db"
+      postconf -e "smtp_sasl_auth_enable = yes" "smtp_sasl_password_maps = hash:$pwfile" \
+                  "smtp_sasl_security_options = noanonymous" "smtp_sasl_tls_security_options = noanonymous"
+    else
+      rm -f "$pwfile" "$pwfile.db"
+      postconf -e "smtp_sasl_auth_enable = no"
+    fi
+    case $sec in
+      starttls) postconf -e "smtp_tls_security_level = encrypt" "smtp_tls_wrappermode = no" ;;
+      tls)      postconf -e "smtp_tls_security_level = encrypt" "smtp_tls_wrappermode = yes" ;;
+      none)     postconf -e "smtp_tls_security_level = may" "smtp_tls_wrappermode = no" ;;
+    esac
+    postconf -e "relayhost = $key"
+    systemctl reload postfix
+    echo "OK"
+    ;;
+
+  relay-off) # deliver directly to the recipients' servers again
+    rm -f /etc/postfix/sasl_passwd /etc/postfix/sasl_passwd.db
+    postconf -e "relayhost =" "smtp_sasl_auth_enable = no" "smtp_tls_security_level = may" "smtp_tls_wrappermode = no"
+    systemctl reload postfix
+    echo "OK"
+    ;;
+
+  inbound-set) # port relay-ip[,relay-ip...] [relay-hostname] [may|encrypt]
+    port=${1:-}; ips=${2:-}; rhost=${3:-}; itls=${4:-may}
+    [[ $itls == may || $itls == encrypt ]] || die "TLS mode must be may or encrypt"
+    [[ $port =~ ^[0-9]{1,5}$ ]] && (( port >= 1024 && port <= 65535 )) || die "port must be between 1024 and 65535"
+    [[ $port != 4190 && $port != 11332 && $port != 11334 && $port != 12340 && $port != 20000 ]] || die "port $port is used by another service"
+    IFS=, read -ra iplist <<<"$ips"
+    (( ${#iplist[@]} >= 1 && ${#iplist[@]} <= 10 )) || die "give 1 to 10 relay IP addresses"
+    for ip in "${iplist[@]}"; do
+      [[ $ip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/([0-9]|[12][0-9]|3[0-2]))?$ ]] || die "invalid IP address: $ip"
+    done
+    [[ -z $rhost ]] || valid_host "$rhost" || die "invalid relay host name"
+    "$0" inbound-off --quiet
+    printf '%s OK\n' "${iplist[@]}" > /etc/postfix/inbound_relay.cidr
+    # master.cf overrides cannot contain spaces: define the restriction in main.cf and refer to it
+    postconf -e "mailroom_relay_in_clients = check_client_access cidr:/etc/postfix/inbound_relay.cidr, reject"
+    postconf -M "$port/inet=$port inet n - y - - smtpd"
+    postconf -P "$port/inet/syslog_name=postfix/relay-in" \
+                "$port/inet/smtpd_client_restrictions=\$mailroom_relay_in_clients" \
+                "$port/inet/smtpd_sasl_auth_enable=no" \
+                "$port/inet/smtpd_tls_security_level=$itls" \
+                "$port/inet/milter_macro_daemon_name=mailroom-relay-in"
+    relay_in_settings
+    if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
+      for ip in "${iplist[@]}"; do ufw allow from "$ip" to any port "$port" proto tcp >/dev/null; done
+    fi
+    if [[ -n $rhost ]]; then
+      echo "$rhost" > /etc/rspamd/external_relay_hostname.map
+      cat > /etc/rspamd/local.d/external_relay.conf <<'EOF2'
+# Mail arrives through your own relay server: check the sender that
+# connected to the relay, not the relay itself (SPF, RBL, greylisting)
+enabled = true;
+rules {
+  MAILROOM_EXTERNAL_RELAY {
+    strategy = "hostname_map";
+    hostname_map = "/etc/rspamd/external_relay_hostname.map";
+  }
+}
+EOF2
+      # Rspamd runs as its own user: its files must be readable (umask 027 would make them root-only)
+      chmod 0644 /etc/rspamd/local.d/external_relay.conf /etc/rspamd/external_relay_hostname.map
+    fi
+    rspamadm configtest >/dev/null && systemctl reload rspamd
+    echo "$port $ips $rhost $itls" > /etc/postfix/inbound_relay.state
+    systemctl reload postfix
+    echo "OK"
+    ;;
+
+  inbound-fixup) # (update.sh) existing relay port: add the Rspamd marker and setting
+    if [[ -f /etc/postfix/inbound_relay.state ]]; then
+      read -r port _ < /etc/postfix/inbound_relay.state
+      if postconf -M "$port/inet" 2>/dev/null | grep -q .; then
+        postconf -P "$port/inet/milter_macro_daemon_name=mailroom-relay-in"
+        relay_in_settings
+        if rspamadm configtest >/dev/null 2>&1; then systemctl reload rspamd; else
+          echo "WARNING: rspamadm configtest failed after writing settings.conf" >&2; fi
+        systemctl reload postfix
+        echo "relay port $port: spam from the relay goes to Junk instead of being refused"
+      fi
+    fi
+    ;;
+
+  inbound-off) # stop accepting mail from the relay port
+    if [[ -f /etc/postfix/inbound_relay.state ]]; then
+      read -r oport oips _ < /etc/postfix/inbound_relay.state
+      postconf -MX "$oport/inet" 2>/dev/null || true
+      if command -v ufw >/dev/null; then
+        IFS=, read -ra oiplist <<<"$oips"
+        for ip in "${oiplist[@]}"; do ufw delete allow from "$ip" to any port "$oport" proto tcp >/dev/null 2>&1 || true; done
+      fi
+    fi
+    rm -f /etc/postfix/inbound_relay.state /etc/postfix/inbound_relay.cidr
+    if [[ -f /etc/rspamd/local.d/external_relay.conf ]] || grep -qs 'managed by Mailroom' /etc/rspamd/local.d/settings.conf; then
+      rm -f /etc/rspamd/local.d/external_relay.conf /etc/rspamd/external_relay_hostname.map
+      grep -qs 'managed by Mailroom' /etc/rspamd/local.d/settings.conf && rm -f /etc/rspamd/local.d/settings.conf
+      systemctl reload rspamd || true
+    fi
+    [[ ${1:-} == --quiet ]] || { systemctl reload postfix; echo "OK"; }
+    ;;
+
+  lan-set) # mx|host target port none|may|encrypt domain [domain ...]
+    # Second send connector: mail for the listed domains goes to a server on the LAN
+    # (e.g. Exchange), either to a fixed host or to the MX found in the local DNS.
+    mode=${1:-}; target=${2:-}; port=${3:-}; ltls=${4:-}; shift 4 || die "missing arguments"
+    [[ $mode == mx || $mode == host ]] || die "mode must be mx or host"
+    [[ $ltls =~ ^(none|may|encrypt)$ ]] || die "security must be none, may or encrypt"
+    [[ $port =~ ^[0-9]{1,5}$ ]] && (( port >= 1 && port <= 65535 )) || die "invalid port"
+    if [[ $mode == host ]]; then valid_host "$target" || die "invalid server address"; fi
+    (( $# >= 1 && $# <= 50 )) || die "give 1 to 50 domains"
+    declare -A seen=()
+    tmp=$(mktemp)
+    echo "# Send connector 2 (written by the Mailroom admin panel)" > "$tmp"
+    for d in "$@"; do
+      valid_domain "$d" || { rm -f "$tmp"; die "invalid domain: $d"; }
+      [[ -n ${seen[$d]:-} ]] && continue; seen[$d]=1
+      if [[ $mode == host ]]; then
+        # an IP or a name in brackets: connect to exactly that server, no MX lookup
+        printf '%s lanout:[%s]:%s\n' "$d" "$target" "$port" >> "$tmp"
+      else
+        # a bare domain as next hop: Postfix looks up its MX records (local DNS)
+        printf '%s lanout:%s:%s\n' "$d" "$d" "$port" >> "$tmp"
+      fi
+    done
+    install -m 0644 "$tmp" /etc/postfix/transport_lan; rm -f "$tmp"
+    postmap hash:/etc/postfix/transport_lan
+    postconf -M "lanout/unix=lanout unix - - n - - smtp"
+    postconf -P "lanout/unix/syslog_name=postfix/lanout" \
+                "lanout/unix/smtp_tls_security_level=$ltls" \
+                "lanout/unix/smtp_tls_wrappermode=no" \
+                "lanout/unix/smtp_sasl_auth_enable=no"
+    cur=$(postconf -h transport_maps)
+    if [[ ",${cur// /}," != *",hash:/etc/postfix/transport_lan,"* ]]; then
+      if [[ -z ${cur// /} ]]; then postconf -e "transport_maps = hash:/etc/postfix/transport_lan"
+      else postconf -e "transport_maps = hash:/etc/postfix/transport_lan, $cur"; fi
+    fi
+    echo "$mode $target $port $ltls $*" > /etc/postfix/lan_connector.state
+    postfix check || die "Postfix reports a problem (see above)"
+    systemctl reload postfix
+    echo "OK"
+    ;;
+
+  lan-off) # remove send connector 2: those domains follow connector 1 again
+    cur=$(postconf -h transport_maps)
+    new=$(echo "$cur" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -vx 'hash:/etc/postfix/transport_lan' | paste -sd, - | sed 's/,/, /g' || true)
+    postconf -e "transport_maps = $new"
+    postconf -MX lanout/unix 2>/dev/null || true
+    rm -f /etc/postfix/transport_lan /etc/postfix/transport_lan.db /etc/postfix/lan_connector.state
+    systemctl reload postfix
+    echo "OK"
+    ;;
+
+  lan-show)
+    cat /etc/postfix/lan_connector.state 2>/dev/null || echo "off"
+    ;;
+
+  relay-show)
+    echo "relayhost=$(postconf -h relayhost)"
+    echo "auth=$(postconf -h smtp_sasl_auth_enable)"
+    echo "tls=$(postconf -h smtp_tls_security_level) wrapper=$(postconf -h smtp_tls_wrappermode)"
+    ;;
+
+  test-mail) # recipient  -> sends a test message and prints what happened to it
+    to=${1:-}
+    [[ ${#to} -le 254 && $to =~ ^[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,63}$ ]] || die "invalid recipient"
+    from="postmaster@${PRIMARY_DOMAIN:-$(hostname -d)}"
+    mid="mailroom-test-$(date +%s)-$RANDOM@$HOSTNAME_FQDN"
+    /usr/sbin/sendmail -f "$from" -- "$to" <<EOF
+From: Mailroom <$from>
+To: <$to>
+Subject: Mailroom test message
+Date: $(date -R)
+Message-ID: <$mid>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+This is a test message from your Mailroom server $HOSTNAME_FQDN.
+If you can read this, sending mail works.
+EOF
+    log=/var/log/mail.log
+    qid=""
+    for _ in $(seq 1 20); do
+      sleep 1
+      qid=$(grep -F "message-id=<$mid>" "$log" 2>/dev/null | tail -n1 | sed -E 's/.*: ([0-9A-Za-z]+): message-id=.*/\1/' || true)
+      [[ -n $qid ]] && grep -F "$qid:" "$log" | grep -q "status=" && break
+    done
+    if [[ -z $qid ]]; then echo "Message submitted, but no log entry was found yet."; exit 0; fi
+    grep -F "$qid:" "$log" | grep -E "status=|relay=|error|warning" | sed -E 's/^.*postfix\//postfix\//' | tail -n 5
+    grep -F "$qid:" "$log" | grep -q "status=sent" && exit 0
+    exit 1
+    ;;
+
+  queue)
+    postqueue -j 2>/dev/null | wc -l
+    ;;
+
+  queue-flush)
+    postqueue -f
+    echo "OK"
+    ;;
+
+  certsync-key) # create (once) the SSH key Mailroom uses to fetch the certificate from the proxy; prints the public key
+    k=/etc/mailroom/certsync_ed25519
+    [[ -f $k ]] || ssh-keygen -q -t ed25519 -N "" -C "mailroom-certsync@$HOSTNAME_FQDN" -f "$k"
+    chmod 0600 "$k"; cat "$k.pub"
+    ;;
+
+  certsync-set) # proxy-host ssh-user cert-name   - fetch the proxy's certificate every day
+    h=${1:-}; u=${2:-}; n=${3:-}
+    valid_host "$h" || die "invalid proxy address"
+    [[ $u =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "invalid user name"
+    valid_domain "$n" || die "invalid certificate name"
+    printf 'HOST=%s\nUSER=%s\nNAME=%s\n' "$h" "$u" "$n" > /etc/mailroom/certsync.conf
+    chmod 0600 /etc/mailroom/certsync.conf
+    cat > /etc/cron.d/mailroom-certsync <<'EOF'
+# fetch the TLS certificate from the Apache proxy (set in the admin panel)
+23 4 * * *  root  /usr/local/sbin/mailroomctl certsync-run >/dev/null 2>&1
+EOF
+    chmod 0644 /etc/cron.d/mailroom-certsync
+    echo "OK"
+    ;;
+
+  certsync-show)
+    if [[ -r /etc/mailroom/certsync.conf ]]; then cat /etc/mailroom/certsync.conf; else echo "HOST="; fi
+    [[ -f /etc/mailroom/certsync_ed25519.pub ]] && echo "PUBKEY=$(cat /etc/mailroom/certsync_ed25519.pub)"
+    [[ -r /var/lib/mailroom/certsync-status ]] && sed 's/^/STATUS_/' /var/lib/mailroom/certsync-status
+    true
+    ;;
+
+  certsync-run) # fetch now; installs the certificate only when it is valid and changed
+    st=/var/lib/mailroom/certsync-status; install -d -m 0755 /var/lib/mailroom
+    say() { printf 'state=%s\ntime=%s\nmessage=%s\n' "$1" "$(date '+%Y-%m-%d %H:%M')" "$2" > "$st"; chmod 0644 "$st"; }
+    fail() { say error "$1"; die "$1"; }
+    [[ -r /etc/mailroom/certsync.conf ]] || die "not configured"
+    # shellcheck disable=SC1091
+    source /etc/mailroom/certsync.conf
+    k=/etc/mailroom/certsync_ed25519
+    [[ -f $k ]] || fail "no SSH key - click 'Create key' first"
+    tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT; chmod 0700 "$tmp"
+    if ! ssh -i "$k" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+         -o UserKnownHostsFile=/etc/mailroom/certsync_known_hosts "$USER@$HOST" "certificate $NAME" > "$tmp/all.pem" 2> "$tmp/err"; then
+      fail "cannot fetch the certificate from $USER@$HOST: $(tail -n 2 "$tmp/err" | tr '\n' ' ')"
+    fi
+    # split: certificates -> fullchain, private key -> privkey
+    awk -v c="$tmp/fullchain.pem" -v k="$tmp/privkey.pem" '
+      /-----BEGIN CERTIFICATE-----/ {o=c} /-----BEGIN .*PRIVATE KEY-----/ {o=k}
+      o {print > o} /-----END/ {o=""}' "$tmp/all.pem"
+    [[ -s $tmp/fullchain.pem && -s $tmp/privkey.pem ]] || fail "the proxy did not send a certificate and a key (check the authorized_keys line)"
+    openssl x509 -in "$tmp/fullchain.pem" -noout 2>/dev/null || fail "the certificate is not valid"
+    [[ $(openssl x509 -in "$tmp/fullchain.pem" -noout -pubkey | sha256sum) == $(openssl pkey -in "$tmp/privkey.pem" -pubout 2>/dev/null | sha256sum) ]] \
+      || fail "the key does not belong to the certificate"
+    openssl x509 -in "$tmp/fullchain.pem" -noout -checkend 86400 >/dev/null || fail "the certificate is expired"
+    names=$(openssl x509 -in "$tmp/fullchain.pem" -noout -ext subjectAltName 2>/dev/null | tail -n +2 | tr -d ' ' | sed 's/DNS://g')
+    ok=no
+    IFS=',' read -ra arr <<<"$names"
+    for x in "${arr[@]}"; do
+      [[ $x == "$HOSTNAME_FQDN" || ( $x == \*.* && ${HOSTNAME_FQDN#*.} == "${x#\*.}" ) ]] && ok=yes
+    done
+    [[ $ok == yes ]] || fail "the certificate is for $names, not for $HOSTNAME_FQDN"
+    if cmp -s "$tmp/fullchain.pem" /etc/ssl/mailroom/proxy-fullchain.pem 2>/dev/null \
+       && [[ $(readlink /etc/ssl/mailroom/fullchain.pem) == /etc/ssl/mailroom/proxy-fullchain.pem ]]; then
+      say ok "certificate unchanged (valid until $(openssl x509 -in "$tmp/fullchain.pem" -noout -enddate | cut -d= -f2))"
+      echo "OK: unchanged"; exit 0
+    fi
+    install -m 0644 -o root -g root "$tmp/fullchain.pem" /etc/ssl/mailroom/proxy-fullchain.pem
+    install -m 0600 -o root -g root "$tmp/privkey.pem"   /etc/ssl/mailroom/proxy-privkey.pem
+    ln -sfn /etc/ssl/mailroom/proxy-fullchain.pem /etc/ssl/mailroom/fullchain.pem
+    ln -sfn /etc/ssl/mailroom/proxy-privkey.pem   /etc/ssl/mailroom/privkey.pem
+    systemctl reload postfix dovecot "$WEB_SVC"
+    say ok "certificate installed (valid until $(openssl x509 -in "$tmp/fullchain.pem" -noout -enddate | cut -d= -f2))"
+    echo "OK: installed"
+    ;;
+
+  certsync-off) # stop fetching; go back to Let's Encrypt on this server or the self-signed certificate
+    rm -f /etc/cron.d/mailroom-certsync /etc/mailroom/certsync.conf /var/lib/mailroom/certsync-status
+    if [[ $(readlink /etc/ssl/mailroom/fullchain.pem) == /etc/ssl/mailroom/proxy-fullchain.pem ]]; then
+      if [[ -f /etc/letsencrypt/live/$HOSTNAME_FQDN/fullchain.pem ]]; then
+        ln -sfn "/etc/letsencrypt/live/$HOSTNAME_FQDN/fullchain.pem" /etc/ssl/mailroom/fullchain.pem
+        ln -sfn "/etc/letsencrypt/live/$HOSTNAME_FQDN/privkey.pem"   /etc/ssl/mailroom/privkey.pem
+      else
+        ln -sfn /etc/ssl/mailroom/selfsigned.crt /etc/ssl/mailroom/fullchain.pem
+        ln -sfn /etc/ssl/mailroom/selfsigned.key /etc/ssl/mailroom/privkey.pem
+      fi
+      systemctl reload postfix dovecot "$WEB_SVC"
+    fi
+    echo "OK"
+    ;;
+
+  stats-local) # [fresh]  mail statistics of this server as JSON (cached 5 minutes)
+    c=/var/lib/mailroom/stats-local.json; install -d -m 0755 /var/lib/mailroom
+    if [[ ${1:-} != fresh && -s $c && -n $(find "$c" -mmin -5 2>/dev/null) ]]; then cat "$c"; exit 0; fi
+    ign=$(cat /etc/mailroom/stats-ignore 2>/dev/null | tr '\n' ',' || true)
+    /usr/local/sbin/mailroom-mailstats ${ign:+--ignore "$ign"} > "$c.tmp" || die "could not read the logs"
+    mv "$c.tmp" "$c"; chmod 0644 "$c"; cat "$c"
+    ;;
+
+  stats-ignore-set) # ip [ip ...]  addresses left out of the statistics (none = clear)
+    : > /etc/mailroom/stats-ignore.tmp
+    for ip in "$@"; do
+      [[ $ip =~ ^[0-9a-fA-F:.]{3,45}$ ]] || { rm -f /etc/mailroom/stats-ignore.tmp; die "invalid address: $ip"; }
+      echo "$ip" >> /etc/mailroom/stats-ignore.tmp
+    done
+    mv /etc/mailroom/stats-ignore.tmp /etc/mailroom/stats-ignore; chmod 0644 /etc/mailroom/stats-ignore
+    rm -f /var/lib/mailroom/stats-local.json /var/lib/mailroom/stats-relay.json
+    echo "OK"
+    ;;
+
+  stats-ignore-show)
+    cat /etc/mailroom/stats-ignore 2>/dev/null || true
+    ;;
+
+  stats-relay-key) # create (once) the SSH key used to read the relay's statistics; prints the public key
+    k=/etc/mailroom/relaystats_ed25519
+    [[ -f $k ]] || ssh-keygen -q -t ed25519 -N "" -C "mailroom-stats@$HOSTNAME_FQDN" -f "$k"
+    chmod 0600 "$k"; cat "$k.pub"
+    ;;
+
+  stats-relay-set) # host user
+    h=${1:-}; u=${2:-}
+    valid_host "$h" || die "invalid relay address"
+    [[ $u =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "invalid user name"
+    printf 'HOST=%s\nUSER=%s\n' "$h" "$u" > /etc/mailroom/relaystats.conf; chmod 0600 /etc/mailroom/relaystats.conf
+    rm -f /var/lib/mailroom/stats-relay.json
+    echo "OK"
+    ;;
+
+  stats-relay-show)
+    if [[ -r /etc/mailroom/relaystats.conf ]]; then cat /etc/mailroom/relaystats.conf; else echo "HOST="; fi
+    [[ -f /etc/mailroom/relaystats_ed25519.pub ]] && echo "PUBKEY=$(cat /etc/mailroom/relaystats_ed25519.pub)"
+    true
+    ;;
+
+  stats-relay) # [fresh]  statistics of the cloud relay as JSON (fetched over SSH, cached 10 minutes)
+    [[ -r /etc/mailroom/relaystats.conf ]] || die "the relay is not set up on the Statistics page"
+    # shellcheck disable=SC1091
+    source /etc/mailroom/relaystats.conf
+    c=/var/lib/mailroom/stats-relay.json; install -d -m 0755 /var/lib/mailroom
+    if [[ ${1:-} == cached ]]; then
+      # for the dashboard: answer from the cache at once, refresh it in the background when older than 10 minutes
+      [[ -s $c ]] || { setsid /usr/local/sbin/mailroomctl stats-relay </dev/null >/dev/null 2>&1 & die "no relay data yet"; }
+      [[ -n $(find "$c" -mmin -10 2>/dev/null) ]] || setsid /usr/local/sbin/mailroomctl stats-relay </dev/null >/dev/null 2>&1 &
+      cat "$c"; exit 0
+    fi
+    ign=$(cat /etc/mailroom/stats-ignore 2>/dev/null | tr '\n' ',' | sed 's/,$//' || true)
+    if [[ ${1:-} != fresh && -s $c && -n $(find "$c" -mmin -10 2>/dev/null) ]]; then cat "$c"; exit 0; fi
+    k=/etc/mailroom/relaystats_ed25519
+    [[ -f $k ]] || die "no SSH key - create it on the Statistics page"
+    if ! timeout 60 ssh -i "$k" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+         -o UserKnownHostsFile=/etc/mailroom/relaystats_known_hosts "$USER@$HOST" "stats --days 7${ign:+ --ignore $ign}" > "$c.tmp" 2> "$c.err"; then
+      e=$(tail -n 2 "$c.err" | tr '\n' ' '); rm -f "$c.tmp" "$c.err"
+      die "cannot read the statistics from $USER@$HOST: $e"
+    fi
+    rm -f "$c.err"
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert "days" in d' "$c.tmp" 2>/dev/null \
+      || { rm -f "$c.tmp"; die "the relay did not answer with statistics (is mailroom-mailstats installed there?)"; }
+    mv "$c.tmp" "$c"; chmod 0644 "$c"; cat "$c"
+    ;;
+
+  relay-log) # N   last N lines of the relay's mail log (over the statistics SSH key)
+    n=${1:-500}; [[ $n =~ ^[0-9]{1,4}$ ]] && (( n >= 1 && n <= 3000 )) || die "lines must be 1-3000"
+    [[ -r /etc/mailroom/relaystats.conf ]] || die "the relay is not set up on the Statistics page"
+    # shellcheck disable=SC1091
+    source /etc/mailroom/relaystats.conf
+    timeout 30 ssh -i /etc/mailroom/relaystats_ed25519 -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+      -o UserKnownHostsFile=/etc/mailroom/relaystats_known_hosts "$USER@$HOST" "log $n" 2>/dev/null \
+      || die "cannot read the log from $USER@$HOST"
+    ;;
+
+  stats-relay-off)
+    rm -f /etc/mailroom/relaystats.conf /var/lib/mailroom/stats-relay.json
+    echo "OK"
+    ;;
+
+  geo-set) # off|junk|reject CC [CC ...]   block mail from sending servers in these countries (Rspamd)
+    mode=${1:-}; shift || true
+    map=/etc/rspamd/local.d/mailroom_blocked_countries.map; conf=/etc/rspamd/local.d/multimap.conf
+    case $mode in
+      off)
+        rm -f "$map" /etc/mailroom/geo.state
+        if [[ -f $conf ]] && grep -q "managed by Mailroom" "$conf"; then rm -f "$conf"; fi
+        systemctl reload rspamd || systemctl restart rspamd
+        echo "OK"; exit 0 ;;
+      junk|reject) ;;
+      *) die "mode must be off, junk or reject" ;;
+    esac
+    (( $# >= 1 && $# <= 250 )) || die "choose 1 to 250 countries"
+    for cc in "$@"; do [[ $cc =~ ^[A-Z]{2}$ ]] || die "invalid country code: $cc"; done
+    if [[ -f $conf ]] && ! grep -q "managed by Mailroom" "$conf"; then
+      die "$conf exists and was not written by Mailroom - add the rule by hand"
+    fi
+    printf '%s\n' "$@" | sort -u > "$map.tmp"; mv "$map.tmp" "$map"; chmod 0644 "$map"
+    if [[ $mode == reject ]]; then
+      # a very high score instead of a forced "reject": mail sent straight to Mailroom is refused,
+      # mail through your own relay goes to Junk (refusing it would make the relay bounce it)
+      act='  score = 100.0;   # far above the "reject" level'
+    else
+      act='  score = 8.0;   # above the "add header" level: the message goes to the Junk folder'
+    fi
+    cat > "$conf.tmp" <<EOF
+# managed by Mailroom (Settings -> Blocked countries) - changes here are overwritten
+MAILROOM_BLOCKED_COUNTRY {
+  type = "country";
+  map = "$map";
+  description = "Sending server is in a blocked country";
+$act
+}
+EOF
+    mv "$conf.tmp" "$conf"; chmod 0644 "$conf"
+    if ! rspamadm configtest >/dev/null 2>&1; then
+      rspamadm configtest || true
+      rm -f "$conf" "$map"; systemctl reload rspamd || true
+      die "Rspamd rejected the rule - nothing was changed"
+    fi
+    echo "$mode $*" > /etc/mailroom/geo.state
+    systemctl reload rspamd || systemctl restart rspamd
+    echo "OK"
+    ;;
+
+  geo-show)
+    cat /etc/mailroom/geo.state 2>/dev/null || echo "off"
+    ;;
+
+  mail-log) # N   last N lines of the mail log (max 3000)
+    n=${1:-500}; [[ $n =~ ^[0-9]{1,4}$ ]] && (( n >= 1 && n <= 3000 )) || die "lines must be 1-3000"
+    if [[ -r /var/log/mail.log ]]; then tail -n "$n" /var/log/mail.log
+    else journalctl -n "$n" --no-pager -o short-iso -t postfix/smtpd -t postfix/smtp -t postfix/lmtp -t postfix/qmgr \
+           -t postfix/cleanup -t postfix/lanout -t postfix/archive -t postfix/bounce -t dovecot 2>/dev/null; fi
+    ;;
+
+  cert-info)
+    f=/etc/ssl/mailroom/fullchain.pem
+    [[ -r $f ]] || { echo "NONE"; exit 0; }
+    echo "subject=$(openssl x509 -in "$f" -noout -subject | sed 's/^subject=//')"
+    echo "issuer=$(openssl x509 -in "$f" -noout -issuer | sed 's/^issuer=//')"
+    echo "notAfter=$(openssl x509 -in "$f" -noout -enddate | sed 's/^notAfter=//')"
+    echo "names=$(openssl x509 -in "$f" -noout -ext subjectAltName 2>/dev/null | tail -n +2 | tr -d ' ' | sed 's/DNS://g')"
+    ;;
+
+  cert-request) # email [extra-name ...]
+    email=${1:-}; shift || true
+    [[ $email =~ ^[^[:space:]@]+@[^[:space:]@]+\.[a-z]{2,}$ ]] || die "invalid e-mail"
+    args=(-d "$HOSTNAME_FQDN")
+    for n in "$@"; do
+      valid_domain "$n" || die "invalid name: $n"
+      [[ $n == "$HOSTNAME_FQDN" ]] && continue
+      args+=(-d "$n")
+    done
+    install -d -m 0755 /var/www/letsencrypt
+    certbot certonly --webroot -w /var/www/letsencrypt --non-interactive --agree-tos \
+      -m "$email" --cert-name "$HOSTNAME_FQDN" --expand \
+      --deploy-hook "/usr/local/sbin/mailroomctl cert-deploy" "${args[@]}" 2>&1 | tail -n 20
+    exit "${PIPESTATUS[0]}"
+    ;;
+
+  cert-deploy) # called by certbot after (re)issuing a certificate
+    live=/etc/letsencrypt/live/$HOSTNAME_FQDN
+    [[ -f $live/fullchain.pem ]] || die "no certificate in $live"
+    ln -sfn "$live/fullchain.pem" /etc/ssl/mailroom/fullchain.pem
+    ln -sfn "$live/privkey.pem"   /etc/ssl/mailroom/privkey.pem
+    systemctl reload postfix dovecot "$WEB_SVC"
+    echo "OK"
+    ;;
+
+  recover-days) # print the number of days deleted mail stays in "Recoverable"
+    sed -n 's/^[[:space:]]*autoexpunge = \([0-9]*\)d.*/\1/p' /etc/dovecot/dovecot.conf | head -n1
+    ;;
+
+  retention-set) # days (1-365)
+    days=${1:-}
+    [[ $days =~ ^[0-9]{1,3}$ ]] && (( days >= 1 && days <= 365 )) || die "days must be 1-365"
+    f=/etc/dovecot/dovecot.conf
+    grep -q '^[[:space:]]*autoexpunge = [0-9]*d' "$f" || die "the Recoverable folder is not configured - run update.sh first"
+    cp -a "$f" "$f.bak"
+    sed -i "s/^\([[:space:]]*autoexpunge = \)[0-9]*d/\1${days}d/" "$f"
+    if ! doveconf -n >/dev/null 2>&1; then mv "$f.bak" "$f"; die "Dovecot rejected the change - nothing was changed"; fi
+    rm -f "$f.bak"
+    systemctl reload dovecot
+    echo "OK: deleted mail is kept $days days"
+    ;;
+
+  folders-show) # days after which Trash and Junk are emptied (0 = never)
+    t=0; j=0
+    if [[ -r /etc/mailroom/folders.conf ]]; then
+      t=$(sed -n 's/^TRASH=\([0-9]*\)$/\1/p' /etc/mailroom/folders.conf); j=$(sed -n 's/^JUNK=\([0-9]*\)$/\1/p' /etc/mailroom/folders.conf)
+    fi
+    echo "TRASH=${t:-0}"; echo "JUNK=${j:-0}"
+    ;;
+
+  folders-set) # trashdays junkdays   (0 = never, otherwise 1-365)
+    for v in "${1:-}" "${2:-}"; do
+      [[ $v =~ ^[0-9]{1,3}$ ]] && (( v <= 365 )) || die "days must be 0-365"
+    done
+    ( umask 022; printf '# written by the Mailroom admin panel - emptied nightly by "mailroomctl folders-clean"\nTRASH=%s\nJUNK=%s\n' \
+        "$((10#$1))" "$((10#$2))" > /etc/mailroom/folders.conf )
+    echo "OK"
+    ;;
+
+  folders-clean) # (cron 03:30) remove old mail from Trash and Junk in every mailbox
+    read -r t j < <("$0" folders-show | sed 's/.*=//' | paste -sd' ')
+    # from Trash: through lazy_expunge, so the messages still go to "Recoverable" first
+    if (( t > 0 )); then doveadm expunge -A mailbox Trash savedbefore "${t}d" 2>/dev/null || true; fi
+    # from Junk: removed directly (lazy_expunge off), spam does not need to be recoverable
+    if (( j > 0 )); then doveadm -o "mail_plugins=quota" expunge -A mailbox Junk savedbefore "${j}d" 2>/dev/null || true; fi
+    echo "OK"
+    ;;
+
+  recoverable-clean) # remove messages older than the retention period from all Recoverable folders
+    days=$(sed -n 's/^[[:space:]]*autoexpunge = \([0-9]*\)d.*/\1/p' /etc/dovecot/dovecot.conf | head -n1)
+    [[ -n $days ]] || die "the Recoverable folder is not configured"
+    doveadm expunge -A mailbox Recoverable savedbefore "${days}d" 2>/dev/null || true
+    echo "OK"
+    ;;
+
+  backup-set) # smb|nfs|local share subdir keep HH:MM [user]   - password on stdin (empty line = keep the stored one)
+    type=${1:-}; share=${2:-}; subdir=${3:-}; keep=${4:-}; at=${5:-}; user=${6:-}
+    case $type in
+      smb) re='^//[A-Za-z0-9._-]+/[A-Za-z0-9._ $-]+(/[A-Za-z0-9._ -]+)*$'
+           [[ $share =~ $re ]] || die "SMB share must look like //nas/share" ;;
+      nfs) [[ $share =~ ^[A-Za-z0-9._-]+:/[A-Za-z0-9._/-]*$ ]] || die "NFS export must look like nas:/volume1/backup" ;;
+      local) [[ $share =~ ^/[A-Za-z0-9._/-]+$ && $share != *..* ]] || die "folder must be an absolute path"
+             [[ $share == /var/vmail* || $share == /etc* || $share == / ]] && die "choose a folder outside the system and mail folders" ;;
+      *) die "type must be smb, nfs or local" ;;
+    esac
+    [[ $subdir =~ ^[A-Za-z0-9._-]{1,64}$ && $subdir != .* ]] || die "subfolder: letters, digits, . _ - only"
+    [[ $keep =~ ^[0-9]{1,3}$ ]] && (( keep >= 1 && keep <= 365 )) || die "keep must be 1-365 days"
+    [[ $at =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "time must be HH:MM"
+    re='^([A-Za-z0-9._-]{1,32}\\)?[A-Za-z0-9._@-]{1,64}$'
+    [[ -z $user || $user =~ $re ]] || die "invalid user name"
+    IFS= read -r pass || true
+    install -d -m 0750 -o root -g www-data /etc/mailroom
+    if [[ $type == smb ]]; then
+      [[ -n $user ]] || die "SMB needs a user name"
+      old=""
+      [[ -r /etc/mailroom/backup.cred ]] && old=$(sed -n 's/^password=//p' /etc/mailroom/backup.cred)
+      [[ -n $pass ]] || pass=$old
+      [[ -n $pass ]] || die "SMB needs a password"
+      [[ $pass != *$'\n'* ]] || die "invalid password"
+      dom=""
+      if [[ $user == *\\* ]]; then dom=${user%%\\*}; user=${user#*\\}; fi
+      ( umask 077; { echo "username=$user"; echo "password=$pass"; if [[ -n $dom ]]; then echo "domain=$dom"; fi; } > /etc/mailroom/backup.cred )
+    else
+      rm -f /etc/mailroom/backup.cred
+    fi
+    q() { printf '%q' "$1"; }
+    ( umask 077; cat > /etc/mailroom/backup.conf <<EOF
+# written by the Mailroom admin panel
+TYPE=$type
+SHARE=$(q "$share")
+SUBDIR=$subdir
+KEEP=$keep
+TIME=$at
+USER_NAME=$(q "${dom:+$dom\\}$user")
+EOF
+    )
+    h=${at%%:*}; m=${at##*:}
+    cat > /etc/cron.d/mailroom-backup <<EOF
+# nightly Mailroom backup (set in the admin panel)
+$((10#$m)) $((10#$h)) * * *  root  /usr/local/sbin/mailroom-backup run
+EOF
+    chmod 0644 /etc/cron.d/mailroom-backup
+    echo "OK"
+    ;;
+
+  backup-show)
+    [[ -r /etc/mailroom/backup.conf ]] || { echo "TYPE="; exit 0; }
+    grep -E '^(TYPE|SHARE|SUBDIR|KEEP|TIME|USER_NAME)=' /etc/mailroom/backup.conf
+    [[ -s /etc/mailroom/backup.cred ]] && echo "HAS_PASSWORD=yes" || echo "HAS_PASSWORD=no"
+    [[ -f /etc/cron.d/mailroom-backup ]] && echo "ENABLED=yes" || echo "ENABLED=no"
+    ;;
+
+  backup-test)
+    [[ -x /usr/local/sbin/mailroom-backup ]] || die "mailroom-backup is not installed - run update.sh"
+    rm -f /var/lib/mailroom/backup-test
+    rc=0; timeout 90 /usr/local/sbin/mailroom-backup test || rc=$?
+    if [[ -s /var/lib/mailroom/backup-test ]]; then cat /var/lib/mailroom/backup-test
+    else echo "state=error"; echo "message=no answer from the destination within 90 seconds"; fi
+    exit $rc
+    ;;
+
+  backup-run) # starts the backup in the background
+    [[ -r /etc/mailroom/backup.conf ]] || die "no backup destination configured"
+    if command -v systemd-run >/dev/null; then
+      systemd-run --quiet --unit="mailroom-backup-$(date +%s)" --collect /usr/local/sbin/mailroom-backup run
+    else
+      setsid /usr/local/sbin/mailroom-backup run </dev/null >/dev/null 2>&1 &
+    fi
+    echo "OK: backup started"
+    ;;
+
+  backup-status)
+    cat /var/lib/mailroom/backup-status 2>/dev/null || echo "state=none"
+    ;;
+
+  backup-log)
+    tail -n 40 /var/log/mailroom-backup.log 2>/dev/null || true
+    ;;
+
+  backup-off) # stop the nightly backup (keeps the settings and the existing backups)
+    rm -f /etc/cron.d/mailroom-backup
+    echo "OK"
+    ;;
+
+  archive-set) # on|off keepdays(0 = forever)
+    # Mail archive: Postfix sends a copy of every message to the pipe transport
+    # "archive", which saves it as an .eml file; the nightly backup zips them.
+    state=${1:-}; keep=${2:-0}
+    [[ $state == on || $state == off ]] || die "state must be on or off"
+    [[ $keep =~ ^[0-9]{1,5}$ ]] && (( keep <= 36500 )) || die "keep must be 0-36500 days"
+    addr=journal@archive.mailroom.invalid
+    if [[ $state == on ]]; then
+      [[ -x /usr/local/sbin/mailroom-archive-store ]] || die "the archive script is not installed - run update.sh"
+      cur=$(postconf -h always_bcc)
+      [[ -z $cur || $cur == "$addr" ]] || die "always_bcc is already set to $cur - remove it first"
+      id mailarchive >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent \
+                                                  --shell /usr/sbin/nologin mailarchive
+      install -d -m 0750 -o root -g mailarchive /var/lib/mailroom/archive
+      install -d -m 0700 -o mailarchive -g mailarchive /var/lib/mailroom/archive/spool
+      install -d -m 0700 -o root -g root /var/lib/mailroom/archive/pending
+      echo "$addr archive:" > /etc/postfix/transport_archive
+      postmap hash:/etc/postfix/transport_archive
+      postconf -M "archive/unix=archive unix - n n - 4 pipe flags=R user=mailarchive argv=/usr/local/sbin/mailroom-archive-store \${queue_id}"
+      postconf -P "archive/unix/syslog_name=postfix/archive"
+      tm=$(postconf -h transport_maps)
+      if [[ ",${tm// /}," != *",hash:/etc/postfix/transport_archive,"* ]]; then
+        postconf -e "transport_maps = hash:/etc/postfix/transport_archive${tm:+, $tm}"
+      fi
+      postconf -e "always_bcc = $addr"
+      postfix check || die "Postfix reports a problem (see above)"
+    else
+      # only stop making new copies: the transport stays, so copies still in the queue are saved
+      [[ $(postconf -h always_bcc) == "$addr" ]] && postconf -X always_bcc
+    fi
+    ( umask 022; printf '# written by the Mailroom admin panel\nENABLED=%s\nKEEP=%s\n' \
+        "$([[ $state == on ]] && echo yes || echo no)" "$keep" > /etc/mailroom/archive.conf )
+    systemctl reload postfix
+    echo "OK"
+    ;;
+
+  archive-show)
+    [[ -r /etc/mailroom/archive.conf ]] && grep -E '^(ENABLED|KEEP)=' /etc/mailroom/archive.conf || echo "ENABLED=no"
+    [[ $(postconf -h always_bcc) == journal@archive.mailroom.invalid ]] && echo "ACTIVE=yes" || echo "ACTIVE=no"
+    n=0; b=0
+    if [[ -d /var/lib/mailroom/archive ]]; then
+      read -r n b < <(find /var/lib/mailroom/archive/spool /var/lib/mailroom/archive/pending -type f -name '*.eml' \
+                        -printf '%s\n' 2>/dev/null | awk '{n++; b+=$1} END {print n+0, b+0}')
+    fi
+    echo "FILES=$n"; echo "BYTES=$b"
+    echo "QUEUED=$(postqueue -j 2>/dev/null | grep -c '"journal@archive.mailroom.invalid"' || true)"
+    ;;
+
+  blocked-apply) # stdin: "mailbox<TAB>junk|discard<TAB>sender" lines (sender = user@domain or @domain)
+    # Writes the Sieve script that Dovecot runs before every delivery (sieve_before).
+    re_box='^[a-z0-9._%+=-]+@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+    re_addr='^[a-z0-9._%+=*?-]+@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+    re_dom='^@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+    declare -A mode addrs doms
+    order=(); n=0
+    while IFS=$'\t' read -r box m s || [[ -n ${box:-} ]]; do
+      [[ -z $box ]] && continue
+      box=${box,,}; s=${s,,}
+      [[ $box =~ $re_box ]] || die "invalid mailbox: $box"
+      [[ $m == junk || $m == discard ]] || die "invalid mode: $m"
+      [[ -v "mode[$box]" ]] || order+=("$box")
+      mode[$box]=$m
+      if [[ $s =~ $re_addr ]]; then addrs[$box]+="\"$s\", "
+      elif [[ $s =~ $re_dom ]]; then doms[$box]+="\"${s#@}\", \"*.${s#@}\", "
+      else die "invalid sender: $s"; fi
+      (( ++n <= 20000 )) || die "too many entries"
+    done
+    f=/etc/dovecot/sieve/blocked-senders.sieve
+    tmp=$(mktemp /etc/dovecot/sieve/.blocked.XXXXXX)
+    {
+      echo "# Blocked senders per mailbox - written by the Mailroom admin panel, do not edit by hand"
+      if (( ${#order[@]} )); then
+        echo 'require ["envelope", "fileinto", "mailbox"];'
+        for box in "${order[@]}"; do
+          lp=${box%@*}; dom=${box#*@}
+          tests=()
+          [[ -n ${addrs[$box]:-} ]] && { l="[${addrs[$box]%, }]"
+            tests+=("address :all :matches \"from\" $l" "envelope :all :matches \"from\" $l"); }
+          [[ -n ${doms[$box]:-} ]] && { l="[${doms[$box]%, }]"
+            tests+=("address :domain :matches \"from\" $l" "envelope :domain :matches \"from\" $l"); }
+          echo
+          echo "# $box"
+          echo "if allof (envelope :all :matches \"to\" [\"$box\", \"$lp+*@$dom\"],"
+          joined=""
+          for t in "${tests[@]}"; do joined+="${joined:+,$'\n'                 }$t"; done
+          echo "          anyof ($joined)) {"
+          if [[ ${mode[$box]} == discard ]]; then echo "  discard;"; else echo "  fileinto :create \"Junk\";"; fi
+          echo "  stop;"
+          echo "}"
+        done
+      fi
+    } > "$tmp"
+    chmod 0644 "$tmp"
+    sievec "$tmp" "$tmp.svbin" 2>&1 || { rm -f "$tmp" "$tmp.svbin"; die "the Sieve script did not compile"; }
+    rm -f "$tmp.svbin"
+    mv "$tmp" "$f"
+    sievec "$f" || die "the Sieve script did not compile in place"
+    echo "OK ${#order[@]} mailboxes, $n entries"
+    ;;
+
+  archive-list) # [N]   newest N archived messages waiting for the next backup (JSON)
+    n=${1:-500}; [[ $n =~ ^[0-9]{1,4}$ ]] || die "invalid number"
+    python3 -I /usr/local/lib/mailroom/archive-read.py list "$n"
+    ;;
+
+  archive-view|archive-get|archive-delete) # NAME   one archived message: details (JSON), the file (base64) or remove it
+    name=${1:-}
+    [[ $name =~ ^[0-9]{8}-[0-9]{6}-[A-Za-z0-9]{1,40}-[0-9]{1,10}\.eml$ ]] || die "invalid message name"
+    python3 -I /usr/local/lib/mailroom/archive-read.py "${cmd#archive-}" "$name"
+    ;;
+
+  pst-job-start) # ID mailbox merge|folder read|unread [display-name]   - starts an uploaded PST import in the background
+    id=${1:-}; mbox=${2:-}; mode=${3:-}; rd=${4:-}; disp=${5:-}
+    [[ $id =~ ^[a-f0-9]{16}$ ]] || die "invalid job id"
+    [[ $mbox =~ ^[a-z0-9._+-]+@[a-z0-9.-]+$ ]] || die "invalid mailbox"
+    [[ $mode == merge || $mode == folder ]] || die "mode must be merge or folder"
+    [[ $rd == read || $rd == unread ]] || die "invalid read flag"
+    disp=$(printf '%s' "$disp" | tr -cd 'A-Za-z0-9 ._()-' | cut -c1-80)
+    up=/var/lib/mailroom/pst-upload/$id; job=/var/lib/mailroom/pst-jobs/$id
+    [[ -d $up && ! -L $up ]] || die "upload not found"
+    [[ ! -e $job ]] || die "this import was already started"
+    doveadm user "$mbox" >/dev/null 2>&1 || die "mailbox $mbox does not exist"
+    install -d -m 0755 -o root -g root /var/lib/mailroom/pst-jobs "$job"
+    # move the file out of the web server's folder first, then check it (no symlink tricks)
+    mv -f "$up/upload.pst" "$job/upload.pst" 2>/dev/null || die "uploaded file not found"
+    rm -rf "$up"
+    if [[ -L $job/upload.pst || ! -f $job/upload.pst || $(stat -c %U "$job/upload.pst") != www-data ]]; then
+      rm -rf "$job"; die "the uploaded file is not valid"
+    fi
+    chown root:root "$job/upload.pst"; chmod 0600 "$job/upload.pst"
+    { echo "mailbox=$mbox"; echo "mode=$mode"; echo "read=$rd"; echo "name=$disp"
+      echo "size=$(stat -c %s "$job/upload.pst")"; echo "started=$(date '+%Y-%m-%d %H:%M')"; } > "$job/job.conf"
+    echo queued > "$job/state"; : > "$job/log"; chmod 0644 "$job/job.conf" "$job/state" "$job/log"
+    systemd-run --quiet --unit="mailroom-pst-$id" --collect /usr/local/sbin/mailroomctl pst-job-run "$id" \
+      || { echo failed > "$job/state"; echo "could not start the import job" > "$job/log"; die "could not start the import job"; }
+    echo "OK"
+    ;;
+
+  pst-job-run) # ID  (internal, started by pst-job-start through systemd-run)
+    [[ -z ${SUDO_USER:-} ]] || die "internal command"
+    id=${1:-}; [[ $id =~ ^[a-f0-9]{16}$ ]] || die "invalid job id"
+    job=/var/lib/mailroom/pst-jobs/$id
+    [[ -f $job/job.conf ]] || die "job not found"
+    mbox=$(sed -n 's/^mailbox=//p' "$job/job.conf"); mode=$(sed -n 's/^mode=//p' "$job/job.conf")
+    rd=$(sed -n 's/^read=//p' "$job/job.conf"); disp=$(sed -n 's/^name=//p' "$job/job.conf")
+    args=("$mbox" "$job/upload.pst")
+    [[ $mode == merge ]] && args+=(--merge)
+    [[ $mode == folder ]] && args+=(--folder "PST import - ${disp:-$(date +%F)}")
+    [[ $rd == unread ]] && args+=(--unread)
+    exec 8>/run/mailroom-pst.lock
+    flock 8                                   # one import at a time; others wait as "queued"
+    echo running > "$job/state"
+    rc=0; nice -n 10 python3 /usr/local/lib/mailroom/pst-import.py "${args[@]}" >> "$job/log" 2>&1 || rc=$?
+    rm -f "$job/upload.pst"
+    chmod -R a+rX "$job" 2>/dev/null || true
+    if (( rc == 0 )); then echo done > "$job/state"; else echo failed > "$job/state"; fi
+    date '+%Y-%m-%d %H:%M' > "$job/finished"; chmod 0644 "$job/finished"
+    ;;
+
+  pst-job-delete) # ID  - remove a finished import from the list (and its contacts/calendar files)
+    id=${1:-}; [[ $id =~ ^[a-f0-9]{16}$ ]] || die "invalid job id"
+    job=/var/lib/mailroom/pst-jobs/$id
+    st=$(cat "$job/state" 2>/dev/null || echo "")
+    [[ $st == running || $st == queued ]] && die "this import is still running"
+    rm -rf "$job" "/var/lib/mailroom/pst-upload/$id"
+    echo "OK"
+    ;;
+
+  pst-clean) # remove unfinished uploads older than 2 days and import reports older than 60 days
+    find /var/lib/mailroom/pst-upload -mindepth 1 -maxdepth 1 -type d -mtime +2 -exec rm -rf {} + 2>/dev/null || true
+    for j in /var/lib/mailroom/pst-jobs/*/; do
+      [[ -f $j/finished && -n $(find "$j/finished" -mtime +60 2>/dev/null) ]] && rm -rf "$j"
+    done
+    echo "OK"
+    ;;
+
+  import-pst) # mailbox file.pst [--merge] [--folder NAME] [--unread]  (root only, not from the web panel)
+    [[ ${SUDO_USER:-root} == www-data ]] && die "import-pst is only available from the command line"
+    exec python3 /usr/local/lib/mailroom/pst-import.py "$@"
+    ;;
+
+  *)
+    echo "usage: mailroomctl {lan-set|lan-off|lan-show|recover-days|retention-set|recoverable-clean|folders-show|folders-set|folders-clean|backup-set|backup-show|backup-test|backup-run|backup-status|backup-log|backup-off|blocked-apply|archive-set|archive-show|archive-list|archive-view|archive-get|archive-delete|inbound-set|inbound-fixup|inbound-off|relay-set|relay-off|relay-show|test-mail|import-pst|pst-job-start|pst-job-delete|pst-clean|dkim-gen|dkim-show|dkim-delete|mailbox-delete|domain-delete|mailbox-usage|mailbox-usage-all|status|restart|queue|queue-flush|cert-info|mail-log|geo-set|geo-show|stats-local|stats-ignore-set|stats-ignore-show|stats-relay|stats-relay-key|stats-relay-set|stats-relay-show|stats-relay-off|relay-log|certsync-key|certsync-set|certsync-show|certsync-run|certsync-off|cert-request|cert-deploy}" >&2
+    exit 2
+    ;;
+esac

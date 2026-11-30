@@ -1,0 +1,5 @@
+hosts = 127.0.0.1
+user = {{DB_MAIL_USER}}
+password = {{DB_MAIL_PASS}}
+dbname = {{DB_NAME}}
+query = SELECT a.goto FROM alias a JOIN domain d ON d.domain=a.domain WHERE a.address='%s' AND a.active=1 AND d.active=1

@@ -1,0 +1,7 @@
+# built packages and editor leftovers
+*.tar.gz
+*.bak
+*.swp
+*~
+.DS_Store
+__pycache__/

@@ -1,0 +1,8 @@
+# Shared domains (send connector 2): the mailboxes that exist on Mailroom are
+# delivered here, every other address of the domain goes to the LAN server
+# (like an Exchange "internal relay" accepted domain).
+hosts = 127.0.0.1
+user = {{DB_MAIL_USER}}
+password = {{DB_MAIL_PASS}}
+dbname = {{DB_NAME}}
+query = SELECT 1 FROM domain WHERE domain='%s' AND active=1 AND lan_shared=1

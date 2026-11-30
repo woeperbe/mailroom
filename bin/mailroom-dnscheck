@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  mailroom-dnscheck - check a domain's mail DNS records as the INTERNET sees them
+#
+#    mailroom-dnscheck example.com              (asks 1.1.1.1)
+#    mailroom-dnscheck example.com 8.8.8.8      (asks another public DNS server)
+#    mailroom-dnscheck --all                  (every domain on Mailroom)
+#
+#  The admin panel checks with the server's own (LAN) DNS. An internal DNS zone,
+#  for example on a Windows/Exchange DNS server, can give other answers than the
+#  public DNS. This script asks a public DNS server directly and shows what it found.
+# =============================================================================
+set -uo pipefail
+
+ENVF=/etc/mailroom/mailroom.env
+[[ $EUID -eq 0 ]] || { echo "Run as root (sudo mailroom-dnscheck ...)." >&2; exit 1; }
+[[ -r $ENVF ]] && source "$ENVF"
+command -v dig >/dev/null || { echo "dig is missing: apt install dnsutils" >&2; exit 1; }
+
+DB=${DB_NAME:-mailroom}
+HOST=${MAIL_HOSTNAME:-$(hostname -f)}
+sql() { mysql --protocol=socket -uroot -N -B "$DB" -e "$1" 2>/dev/null; }
+setting() { sql "SELECT value FROM settings WHERE name='$1'"; }
+
+if [[ ${1:-} == --all ]]; then
+  for d in $(sql "SELECT domain FROM domain WHERE active=1 ORDER BY domain"); do "$0" "$d" "${2:-1.1.1.1}"; echo; done
+  exit 0
+fi
+DOMAIN=${1:-}; NS=${2:-1.1.1.1}
+[[ $DOMAIN =~ ^([a-z0-9-]+\.)+[a-z]{2,63}$ ]] || { echo "usage: mailroom-dnscheck DOMAIN [DNS-SERVER] | --all" >&2; exit 2; }
+
+if [[ -t 1 ]]; then G=$'\e[1;32m'; Y=$'\e[1;33m'; R=$'\e[1;31m'; D=$'\e[2m'; B=$'\e[1m'; N=$'\e[0m'; else G= Y= R= D= B= N=; fi
+
+# ---------------------------------------------------- expected values ---
+MX=$HOST
+[[ $(setting inbound_enabled) == 1 && -n $(setting inbound_host) ]] && MX=$(setting inbound_host)
+SPF="v=spf1 mx a:$HOST -all"
+if [[ $(setting relay_enabled) == 1 && -n $(setting relay_host) ]]; then
+  r=$(setting relay_host)
+  if [[ $r =~ ^[0-9.]+$ ]]; then SPF="v=spf1 ip4:$r mx -all"; else SPF="v=spf1 a:$r mx -all"; fi
+fi
+SEL=$(sql "SELECT dkim_selector FROM domain WHERE domain='$DOMAIN'"); SEL=${SEL:-mail}
+DKIM=$(/usr/local/sbin/mailroomctl dkim-show "$DOMAIN" "$SEL" 2>/dev/null || true)
+[[ -z $DKIM || $DKIM == NONE ]] && DKIM=""
+
+# ------------------------------------------------------------- helpers ---
+norm()   { tr 'A-Z' 'a-z' <<<"$1" | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//; s/\.$//'; }
+squash() { tr -d '[:space:]' <<<"$1" | tr 'A-Z' 'a-z'; }
+lookup() { # type name -> one answer per line (TXT pieces joined)
+  dig +short +time=3 +tries=2 "@$NS" "$1" "$2" 2>/dev/null | sed -e 's/" "//g' -e 's/^"//' -e 's/"$//' | grep -v '^;' || true
+}
+
+ok=0; bad=0
+check() { # type name expected description
+  local type=$1 name=$2 exp=$3 desc=$4 found status="" line kind
+  found=$(lookup "$type" "$name")
+  if [[ -z $found ]]; then
+    # a CNAME may be published as an A record pointing to the server instead
+    if [[ $type == CNAME ]] && [[ -n $(lookup A "$name") ]]; then found="A $(lookup A "$name" | paste -sd' ')"; fi
+  fi
+  if [[ -z $found ]]; then status=missing
+  else
+    status=different
+    while IFS= read -r line; do
+      case $type in
+        TXT)
+          kind=$(sed -E 's/[[:space:];].*//' <<<"$exp" | tr 'A-Z' 'a-z')
+          [[ $(tr 'A-Z' 'a-z' <<<"$line") == "$kind"* ]] || continue
+          [[ $(squash "$line") == "$(squash "$exp")" ]] && status=ok ;;
+        MX|SRV|CNAME)  # only the target host matters
+          [[ $(norm "$line" | awk '{print $NF}') == "$(norm "$exp" | awk '{print $NF}')" ]] && status=ok ;;
+        *) [[ $(norm "$line") == "$(norm "$exp")" ]] && status=ok ;;
+      esac
+    done <<<"$found"
+  fi
+  case $status in
+    ok)        printf '%s%-10s%s' "$G" ok "$N"; ((ok++)) ;;
+    different) printf '%s%-10s%s' "$Y" different "$N"; ((bad++)) ;;
+    missing)   printf '%s%-10s%s' "$R" missing "$N"; ((bad++)) ;;
+  esac
+  printf '%-6s %s  %s(%s)%s\n' "$type" "$B$name$N" "$D" "$desc" "$N"
+  if [[ $status != ok ]]; then
+    printf '           expected: %s\n' "$(cut -c1-110 <<<"$exp")"
+    if [[ -n $found ]]; then
+      while IFS= read -r line; do printf '           found:    %s\n' "$(cut -c1-110 <<<"$line")"; done <<<"$found"
+    fi
+  fi
+}
+
+echo "${B}$DOMAIN${N} as seen on the internet (DNS server $NS)"
+echo
+IP=$(setting server_ip); IP=${IP:-${SERVER_IP:-}}
+check A     "$HOST"                       "$IP" "mail server; publicly this is normally your public IP or proxy, so 'different' can be fine"
+check MX    "$DOMAIN"                     "10 $MX."                         "where mail for the domain is delivered"
+check TXT   "$DOMAIN"                     "$SPF"                            "SPF"
+if [[ -n $DKIM ]]; then
+  check TXT "$SEL._domainkey.$DOMAIN"     "$DKIM"                           "DKIM public key"
+else
+  echo "${Y}no key${N}   TXT    $SEL._domainkey.$DOMAIN  ${D}(generate the DKIM key in the admin panel first)${N}"
+fi
+POL=$(sql "SELECT dmarc_policy FROM domain WHERE domain='$DOMAIN'"); POL=${POL:-quarantine}
+AL=$(sql "SELECT dmarc_align FROM domain WHERE domain='$DOMAIN'"); AL=${AL:-s}
+check TXT   "_dmarc.$DOMAIN"              "v=DMARC1; p=$POL; rua=mailto:postmaster@$DOMAIN; adkim=$AL; aspf=$AL" "DMARC"
+check CNAME "autodiscover.$DOMAIN"        "$HOST."                          "ActiveSync / Outlook autodiscover"
+check SRV   "_autodiscover._tcp.$DOMAIN"  "0 1 443 $HOST."                  "autodiscover (SRV)"
+check CNAME "autoconfig.$DOMAIN"          "$HOST."                          "Thunderbird autoconfig"
+check SRV   "_imaps._tcp.$DOMAIN"         "0 1 993 $HOST."                  "IMAP over TLS"
+check SRV   "_submissions._tcp.$DOMAIN"   "0 1 465 $HOST."                  "SMTP submission over TLS"
+echo
+echo "$ok ok, $bad to check"

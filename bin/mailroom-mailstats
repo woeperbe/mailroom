@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+# =============================================================================
+#  mailroom-mailstats - mail statistics from the Postfix and Rspamd logs, as JSON
+#
+#  Used by the Mailroom admin panel (Statistics page) on Mailroom itself and on
+#  the cloud relay server. Reads /var/log/mail.log* and /var/log/rspamd/rspamd.log*
+#  of the last N days (default 7). Only counts, no message contents.
+#
+#    mailroom-mailstats            JSON on stdout
+#    mailroom-mailstats --days 14
+#
+#  Works with Python 3.6+ (Ubuntu 18.04 and newer).
+# =============================================================================
+import collections, datetime, glob, gzip, json, os, re, socket, sys
+
+DAYS = 7
+if '--days' in sys.argv:
+    try:
+        DAYS = max(1, min(31, int(sys.argv[sys.argv.index('--days') + 1])))
+    except (ValueError, IndexError):
+        pass
+# a forced SSH command passes the client's request in SSH_ORIGINAL_COMMAND
+m = re.search(r'--days\s+(\d+)', os.environ.get('SSH_ORIGINAL_COMMAND', ''))
+if m:
+    DAYS = max(1, min(31, int(m.group(1))))
+
+# addresses to leave out of the counts (e.g. a known misconfigured server on the LAN)
+IGNORE = []
+def _ignore(txt):
+    for ip in re.split(r'[\s,]+', txt or ''):
+        if re.match(r'^[0-9a-fA-F:.]{3,45}$', ip):
+            IGNORE.append('[' + ip + ']')
+if '--ignore' in sys.argv:
+    try:
+        _ignore(sys.argv[sys.argv.index('--ignore') + 1])
+    except IndexError:
+        pass
+m = re.search(r'--ignore\s+([0-9a-fA-F:.,]+)', os.environ.get('SSH_ORIGINAL_COMMAND', ''))
+if m:
+    _ignore(m.group(1))
+
+# "log N" (over the restricted SSH key): print the last N lines of the mail log instead of statistics
+m = re.search(r'\blog\s+(\d{1,4})\b', os.environ.get('SSH_ORIGINAL_COMMAND', '') + ' ' + ' '.join(sys.argv[1:]))
+if m and ('log' in sys.argv[1:] or os.environ.get('SSH_ORIGINAL_COMMAND', '').split()[:1] == ['log']):
+    n = max(1, min(3000, int(m.group(1))))
+    path = '/var/log/mail.log'
+    try:
+        with open(path, 'rb') as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            block = min(size, n * 400 + 4096)
+            fh.seek(size - block)
+            data = fh.read().decode('utf-8', 'replace').splitlines()
+        sys.stdout.write('\n'.join(data[-n:]) + '\n')
+    except OSError as e:
+        sys.stdout.write('cannot read %s: %s\n' % (path, e))
+    sys.exit(0)
+
+LOGDIR = '/var/log'
+if '--logdir' in sys.argv:                     # for testing
+    LOGDIR = sys.argv[sys.argv.index('--logdir') + 1]
+
+today = datetime.date.today()
+first = today - datetime.timedelta(days=DAYS - 1)
+YEAR = today.year
+MONTHS = {m: i for i, m in enumerate(['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'], 1)}
+
+
+def log_files(pattern):
+    """current + rotated logs, oldest first, skipping files older than the period"""
+    files = [f for f in glob.glob(pattern) if os.path.isfile(f)]
+    limit = datetime.datetime.combine(first, datetime.time()).timestamp()
+    files = [f for f in files if os.path.getmtime(f) >= limit]
+    return sorted(files, key=os.path.getmtime)
+
+
+def lines(path):
+    opener = gzip.open if path.endswith('.gz') else open
+    try:
+        with opener(path, 'rt', encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                yield line
+    except OSError:
+        return
+
+
+def syslog_day(line):
+    """date of a syslog line: ISO 2026-11-21T08:11:02... or traditional 'Nov 21 08:11:02'"""
+    if line[:4].isdigit() and line[4:5] == '-':
+        try:
+            return datetime.date(int(line[0:4]), int(line[5:7]), int(line[8:10]))
+        except ValueError:
+            return None
+    mon = MONTHS.get(line[:3])
+    if not mon:
+        return None
+    try:
+        d = datetime.date(YEAR, mon, int(line[4:6]))
+    except ValueError:
+        return None
+    if d > today:                      # December lines read in January
+        d = d.replace(year=YEAR - 1)
+    return d
+
+
+def new_day():
+    return collections.OrderedDict((k, 0) for k in (
+        'connections', 'received', 'delivered', 'sent', 'to_lan', 'deferred', 'bounced',
+        'rejected', 'clean', 'spam', 'greylist', 'spam_rejected'))
+
+
+days = collections.OrderedDict()
+d = first
+while d <= today:
+    days[d.isoformat()] = new_day()
+    d += datetime.timedelta(days=1)
+
+reasons = collections.Counter()
+pscreen = collections.Counter()      # with postscreen, its CONNECT lines are the real connection count
+reject_clients = collections.Counter()
+spam_symbols = collections.Counter()
+countries = collections.Counter()      # blocked-country hits (Mailroom admin panel rule)
+RE_COUNTRY = re.compile(r'MAILROOM_BLOCKED_COUNTRY\([^)]*\)\{([A-Za-z]{2})')
+
+RE_REJECT = re.compile(r'NOQUEUE: reject: \S+ from ([^\[]*)\[([0-9a-fA-F:.]+)\][^ ]*: (\d{3}) [0-9.]+ (.*?)(; from=|$)')
+
+
+def reason_text(raw):
+    t = re.sub(r'<[^>]*>: ', '', raw)                    # drop the address in front
+    t = re.sub(r'\[[0-9a-fA-F:.]+\]', '[ip]', t)
+    t = re.sub(r'client \S+ blocked', 'client blocked', t)
+    t = re.sub(r'https?://\S+', '', t)
+    t = re.sub(r'\s+', ' ', t).strip(' ;')
+    if 'Recipient address rejected: User unknown' in t or 'undeliverable address' in t:
+        return 'Recipient address rejected: unknown user'
+    return t[:120]
+
+
+for f in log_files(LOGDIR + '/mail.log*'):
+    for line in lines(f):
+        if 'postfix' not in line:
+            continue
+        day = syslog_day(line)
+        if not day or day < first or day > today:
+            continue
+        if IGNORE and any(ip in line for ip in IGNORE):
+            continue
+        # copies for the mail archive are not real deliveries
+        if 'postfix/archive[' in line or 'journal@archive.mailroom.invalid' in line:
+            continue
+        c = days[day.isoformat()]
+        if 'postfix/smtpd[' in line and ': connect from ' in line:
+            c['connections'] += 1
+        elif 'postfix/postscreen[' in line and ': CONNECT from ' in line:
+            pscreen[day.isoformat()] += 1
+        elif 'NOQUEUE: reject:' in line:
+            c['rejected'] += 1
+            m = RE_REJECT.search(line)
+            if m:
+                reasons[reason_text(m.group(4))] += 1
+                reject_clients[m.group(2)] += 1
+            else:
+                reasons['other'] += 1
+        elif 'postfix/cleanup[' in line and ': message-id=' in line:
+            c['received'] += 1
+        elif ' status=' in line:
+            if 'status=sent' in line:
+                if 'dovecot' in line or 'lmtp' in line.split(' relay=')[-1][:40]:
+                    c['delivered'] += 1
+                elif 'postfix/lanout[' in line:
+                    c['to_lan'] += 1
+                else:
+                    c['sent'] += 1
+            elif 'status=deferred' in line:
+                c['deferred'] += 1
+            elif 'status=bounced' in line:
+                c['bounced'] += 1
+        elif 'milter-reject' in line:
+            c['spam_rejected'] += 1
+
+for k, n in pscreen.items():
+    days[k]['connections'] = n
+
+# Rspamd: one line per scanned message, e.g. "... (default: T (add header): [9.10/6.00] [SYMBOL(1.0)...]"
+RE_RSPAMD = re.compile(r'^(\d{4}-\d{2}-\d{2}) .*\(default: [TF] \(([a-z ]+)\): \[[-0-9.]+/[-0-9.]+\] \[([^\]]*)\]')
+have_rspamd = False
+for f in log_files(LOGDIR + '/rspamd/rspamd.log*'):
+    have_rspamd = True
+    for line in lines(f):
+        if 'rspamd_task_write_log' not in line and '(default:' not in line:
+            continue
+        m = RE_RSPAMD.search(line)
+        if not m:
+            continue
+        k = m.group(1)
+        if k not in days:
+            continue
+        mc = RE_COUNTRY.search(line)
+        if mc:
+            countries[mc.group(1).upper()] += 1
+        action = m.group(2)
+        c = days[k]
+        if action == 'no action':
+            c['clean'] += 1
+        elif action in ('add header', 'rewrite subject'):
+            c['spam'] += 1
+        elif action in ('greylist', 'soft reject'):
+            c['greylist'] += 1
+        elif action == 'reject':
+            c['spam_rejected'] += 1
+        if action != 'no action':
+            for sym in m.group(3).split(','):
+                name = sym.split('(')[0].strip()
+                if name and not name.startswith(('ARC_', 'R_DKIM_', 'DKIM_', 'MIME_', 'RCPT_', 'FROM_', 'TO_', 'RCVD_', 'ASN', 'MID_', 'PREVIOUSLY_')):
+                    spam_symbols[name] += 1
+
+out = collections.OrderedDict()
+out['host'] = socket.getfqdn()
+out['generated'] = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
+out['days'] = [dict(date=k, **v) for k, v in days.items()]
+out['rspamd'] = have_rspamd
+out['reasons'] = reasons.most_common(12)
+out['reject_clients'] = reject_clients.most_common(10)
+out['spam_symbols'] = spam_symbols.most_common(10)
+out['blocked_countries'] = countries.most_common(20)
+out['ignored'] = [ip.strip('[]') for ip in IGNORE]
+
+
+def services():
+    """state of the mail-related services that are installed on this server"""
+    import subprocess
+    names = ['postfix', 'rspamd', 'redis-server', 'opendkim', 'postgrey', 'spamassassin', 'clamav-daemon',
+             'fail2ban', 'ufw', 'nginx', 'apache2', 'certbot.timer']
+    res = []
+    try:
+        known = subprocess.run(['systemctl', 'list-unit-files', '--no-legend', '--no-pager'],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=10).stdout
+    except Exception:
+        return res
+    units = {l.split()[0] for l in known.splitlines() if l.strip()}
+    for n in names:
+        unit = n if '.' in n else n + '.service'
+        if unit not in units:
+            continue
+        try:
+            st = subprocess.run(['systemctl', 'is-active', unit], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                universal_newlines=True, timeout=5).stdout.strip() or 'unknown'
+        except Exception:
+            st = 'unknown'
+        if st != 'active':
+            # installed but switched off on purpose (disabled and not running): not part of this server's mail setup
+            try:
+                en = subprocess.run(['systemctl', 'is-enabled', unit], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    universal_newlines=True, timeout=5).stdout.strip()
+            except Exception:
+                en = ''
+            if en in ('disabled', 'masked'):
+                continue
+        res.append([n, st])
+    return res
+
+
+out['services'] = services()
+json.dump(out, sys.stdout)
+sys.stdout.write('\n')

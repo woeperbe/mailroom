@@ -1,0 +1,10 @@
+# Maps every mailbox to itself so a catch-all (@domain) alias does not
+# swallow mail for existing mailboxes. Also applies the mailbox's forwarding:
+#   local   -> the mailbox itself
+#   both    -> the mailbox itself + the forwarding address
+#   forward -> only the forwarding address
+hosts = 127.0.0.1
+user = {{DB_MAIL_USER}}
+password = {{DB_MAIL_PASS}}
+dbname = {{DB_NAME}}
+query = SELECT CONCAT_WS(',', IF(forward_mode='forward' AND forward_to<>'', NULL, username), IF(forward_mode IN ('both','forward') AND forward_to<>'', forward_to, NULL)) FROM mailbox WHERE username='%s' AND active=1

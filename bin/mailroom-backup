@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  mailroom-backup - nightly backup of Mailroom to a NAS (SMB or NFS) or a folder
+#
+#    mailroom-backup run    make today's backup
+#    mailroom-backup test   check that the destination can be reached and written
+#
+#  Each run creates  <destination>/<subfolder>/YYYY-MM-DD/  with
+#    databases.sql.gz   both databases (mailboxes, aliases, settings, SOGo data)
+#    config.tar.gz      Mailroom, Postfix, Dovecot, SOGo, Rspamd config + DKIM keys
+#    vmail/             all mail. Unchanged messages are hard links to the
+#                       previous day, so each extra day only stores what changed.
+#  and, when the mail archive is on, <destination>/<subfolder>/mail-archive/
+#    mail-archive-YYYY-MM-DD.zip   every message that passed through Mailroom since
+#                       the previous backup, one .eml text file per message. The
+#                       local archive folder is emptied once the backup succeeded.
+#  Settings: /etc/mailroom/backup.conf (written by the admin panel)
+# =============================================================================
+set -Eeuo pipefail
+umask 077
+
+CONF=/etc/mailroom/backup.conf
+CRED=/etc/mailroom/backup.cred
+ENVF=/etc/mailroom/mailroom.env
+STATE_DIR=/var/lib/mailroom
+STATUS=$STATE_DIR/backup-status
+LOG=/var/log/mailroom-backup.log
+MNT=/mnt/mailroom-backup
+MODE=${1:-run}
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+[[ $MODE == run || $MODE == test ]] || { echo "usage: mailroom-backup run|test" >&2; exit 2; }
+# a test writes its result to its own file, so the panel keeps showing the last real backup
+[[ $MODE == test ]] && STATUS=$STATE_DIR/backup-test
+
+mkdir -p "$STATE_DIR"
+exec >>"$LOG" 2>&1
+echo "==== $(date -Is) mailroom-backup $MODE"
+
+status() { # state message [extra lines]
+  {
+    echo "state=$1"
+    echo "time=$(date '+%Y-%m-%d %H:%M')"
+    echo "mode=$MODE"
+    echo "message=${2//$'\n'/ }"
+    if [[ -n ${3:-} ]]; then echo "$3"; fi
+  } > "$STATUS.tmp"
+  mv "$STATUS.tmp" "$STATUS"
+  chmod 0644 "$STATUS"
+}
+fail() { echo "ERROR: $*"; status error "$*" "${prev_ok:-}"; exit 1; }
+
+[[ -r $CONF ]] || fail "no backup destination configured"
+# shellcheck disable=SC1090
+source "$CONF"     # TYPE SHARE SUBDIR KEEP SMBVERS
+# shellcheck disable=SC1090
+[[ -r $ENVF ]] && source "$ENVF"
+DB_NAME=${DB_NAME:-mailroom}; DB_SOGO_NAME=${DB_SOGO_NAME:-sogo}
+KEEP=${KEEP:-30}; SUBDIR=${SUBDIR:-mailroom}
+
+exec 9>/run/mailroom-backup.lock
+if ! flock -n 9; then
+  echo "a backup is already running"
+  [[ $MODE == test ]] && status error "a backup is running right now - try again later"
+  exit 1
+fi
+prev_ok=$(grep -E '^(last_ok|count)=' "$STATUS" 2>/dev/null || true)
+[[ $MODE == run ]] && status running "backup started" "$prev_ok"
+
+# ------------------------------------------------------------ destination ---
+mounted=no
+cleanup() {
+  if [[ $mounted == yes ]]; then sync; umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
+
+case $TYPE in
+  smb)
+    mkdir -p "$MNT"
+    mountpoint -q "$MNT" && umount "$MNT" || true
+    ok=no
+    for v in ${SMBVERS:-3.0 2.1}; do
+      if mount -t cifs "$SHARE" "$MNT" -o "credentials=$CRED,vers=$v,uid=0,gid=0,file_mode=0600,dir_mode=0700,noperm" 2>/tmp/mailroom-backup-mount.err; then
+        ok=yes; echo "mounted $SHARE (SMB $v)"; break
+      fi
+    done
+    [[ $ok == yes ]] || fail "cannot connect to $SHARE: $(tr '\n' ' ' < /tmp/mailroom-backup-mount.err) (check the share name, user name and password)"
+    mounted=yes; BASE=$MNT ;;
+  nfs)
+    mkdir -p "$MNT"
+    mountpoint -q "$MNT" && umount "$MNT" || true
+    mount -t nfs "$SHARE" "$MNT" -o rw,soft,timeo=150,retrans=3 2>/tmp/mailroom-backup-mount.err \
+      || fail "cannot mount $SHARE: $(tr '\n' ' ' < /tmp/mailroom-backup-mount.err) (check that the NAS allows this server's IP)"
+    mounted=yes; BASE=$MNT ;;
+  local)
+    mkdir -p "$SHARE"; BASE=$SHARE ;;
+  *) fail "unknown destination type '$TYPE'" ;;
+esac
+
+DEST=$BASE/$SUBDIR
+mkdir -p "$DEST" || fail "cannot create $DEST (no write permission on the share?)"
+
+# Hard links let each day share unchanged messages with the previous day
+hardlinks=no
+t1="$DEST/.mailroom-test-$$"; t2="$t1.link"
+echo test > "$t1" || fail "cannot write to $DEST (no write permission on the share?)"
+ln "$t1" "$t2" 2>/dev/null && hardlinks=yes
+rm -f "$t1" "$t2"
+free=$(df -h --output=avail "$DEST" 2>/dev/null | tail -1 | tr -d ' ')
+
+if [[ $MODE == test ]]; then
+  msg="destination OK: $DEST is writable, ${free:-?} free"
+  [[ $hardlinks == yes ]] && msg+=", daily snapshots supported" || msg+=", no hard links: mail is kept as one mirror copy"
+  echo "$msg"; status ok "$msg"
+  exit 0
+fi
+
+# ------------------------------------------------------------------- run ---
+day=$(date +%F)
+SNAP=$DEST/$day
+WORK=$DEST/.$day.partial
+# unfinished folders from earlier failed runs are useless: remove them
+find "$DEST" -mindepth 1 -maxdepth 1 -type d -name '.20[0-9][0-9]-[0-9][0-9]-[0-9][0-9].partial' -exec rm -rf {} + 2>/dev/null || true
+mkdir -p "$WORK"
+start=$(date +%s)
+
+echo "-- databases"
+mysqldump --single-transaction --quick --routines --events --databases "$DB_NAME" "$DB_SOGO_NAME" \
+  | gzip -6 > "$WORK/databases.sql.gz" || fail "database dump failed"
+
+echo "-- configuration"
+tar czf "$WORK/config.tar.gz" --ignore-failed-read -C / \
+  etc/mailroom etc/postfix etc/dovecot etc/sogo etc/rspamd/local.d etc/rspamd/dkim_selectors.map \
+  var/lib/rspamd/dkim etc/apache2/sites-available/mailroom.conf etc/letsencrypt 2>/dev/null \
+  || [[ -s $WORK/config.tar.gz ]] || fail "configuration archive failed"
+
+echo "-- mail"
+prev=$(find "$DEST" -mindepth 1 -maxdepth 1 -type d -name '20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]' ! -name "$day" | sort | tail -n 1)
+if [[ $hardlinks == yes ]]; then
+  linkdest=()
+  [[ -n $prev && -d $prev/vmail ]] && linkdest=(--link-dest="$prev/vmail")
+  [[ -d $SNAP/vmail && -z $prev ]] && linkdest=(--link-dest="$SNAP/vmail")
+  # -L: copy symbolic links as files. A mail filter made in the webmail is a symlink
+  # (.dovecot.sieve -> sieve/sogo.sieve) and some NAS shares (NFS/SMB) refuse symlinks.
+  rc=0; rsync -rLt --delete "${linkdest[@]}" /var/vmail/ "$WORK/vmail/" || rc=$?
+  # 24 = files vanished while copying: normal for a live Maildir (messages moved from new/ to cur/)
+  (( rc == 0 || rc == 24 )) || fail "copying the mail failed (rsync exit code $rc): $(tail -n 30 "$LOG" 2>/dev/null | grep -m1 -E '^rsync: ' | cut -c1-200)"
+else
+  # no hard links on this share: keep one mirror of the mail next to the daily files
+  rc=0; rsync -rLt --delete /var/vmail/ "$DEST/vmail-mirror/" || rc=$?
+  (( rc == 0 || rc == 24 )) || fail "copying the mail failed (rsync exit code $rc): $(tail -n 30 "$LOG" 2>/dev/null | grep -m1 -E '^rsync: ' | cut -c1-200)"
+  echo "mail mirrored to $DEST/vmail-mirror (no daily mail snapshots on this share)" > "$WORK/MAIL-IS-IN-vmail-mirror.txt"
+fi
+
+# ------------------------------------------------------------ mail archive ---
+ARCH=/var/lib/mailroom/archive
+# days to keep the archive zips on the NAS (0 = keep them forever)
+ARCH_KEEP=$(sed -n 's/^KEEP=\([0-9]*\)$/\1/p' /etc/mailroom/archive.conf 2>/dev/null || true)
+ARCH_KEEP=${ARCH_KEEP:-0}
+archived=0; archzip=""
+if [[ -d $ARCH/spool ]]; then
+  echo "-- mail archive"
+  install -d -m 0700 -o root -g root "$ARCH/pending"
+  if [[ -n $(find "$ARCH/spool" -maxdepth 1 -type f -name '*.eml' -print -quit) ]]; then
+    # swap in an empty folder first, so new mail keeps being saved while we zip
+    batch=$ARCH/pending/$(date +%Y%m%d-%H%M%S)
+    install -d -m 0700 -o mailarchive -g mailarchive "$ARCH/spool.new"
+    mv "$ARCH/spool" "$batch"
+    mv "$ARCH/spool.new" "$ARCH/spool"
+    sleep 2   # let a message that was being written finish
+  fi
+  archived=$(find "$ARCH/pending" -type f -name '*.eml' | wc -l)
+  if (( archived > 0 )); then
+    AD=$DEST/mail-archive
+    mkdir -p "$AD" || fail "cannot create $AD"
+    archzip=$AD/mail-archive-$day.zip
+    [[ -e $archzip ]] && archzip=$AD/mail-archive-$day-$(date +%H%M).zip
+    rm -f "$AD/.zip-partial"
+    # one flat zip; files are named date-time-queueid-n.eml so the names are unique
+    find "$ARCH/pending" -type f -name '*.eml' | sort \
+      | zip -q -j -X -@ "$AD/.zip-partial" || fail "zipping the mail archive failed"
+    unzip -tq "$AD/.zip-partial" >/dev/null || fail "the mail archive zip on the NAS is damaged"
+    mv "$AD/.zip-partial" "$archzip"
+    echo "   $archived messages -> $archzip"
+  else
+    echo "   no new messages in the archive"
+  fi
+  if (( ARCH_KEEP > 0 )) && [[ -d $DEST/mail-archive ]]; then
+    limit=$(date -d "-$ARCH_KEEP days" +%F)
+    for z in "$DEST"/mail-archive/mail-archive-20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]*.zip; do
+      [[ -e $z ]] || continue
+      zd=${z##*/mail-archive-}; zd=${zd:0:10}
+      if [[ $zd < $limit ]]; then echo "   removing old archive $z"; rm -f "$z"; fi
+    done
+  fi
+fi
+
+rm -rf "$SNAP"
+mv "$WORK" "$SNAP"
+
+echo "-- removing backups older than $KEEP days"
+mapfile -t all < <(find "$DEST" -mindepth 1 -maxdepth 1 -type d -name '20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]' | sort)
+if (( ${#all[@]} > KEEP )); then
+  for old in "${all[@]:0:${#all[@]}-KEEP}"; do echo "   removing $old"; rm -rf "$old"; done
+fi
+count=$(find "$DEST" -mindepth 1 -maxdepth 1 -type d -name '20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]' | wc -l)
+
+# also empty the Recoverable folders of messages past their retention
+days=$(sed -n 's/^[[:space:]]*autoexpunge = \([0-9]*\)d.*/\1/p' /etc/dovecot/dovecot.conf | head -n1)
+[[ -n $days ]] && doveadm expunge -A mailbox Recoverable savedbefore "${days}d" 2>/dev/null || true
+
+dbsize=$(du -h "$SNAP/databases.sql.gz" | cut -f1)
+secs=$(( $(date +%s) - start ))
+free=$(df -h --output=avail "$DEST" 2>/dev/null | tail -1 | tr -d ' ')
+msg="backup $day complete in ${secs}s (databases $dbsize); $count daily backups kept; ${free:-?} free on the destination"
+[[ $hardlinks == yes ]] || msg+="; mail kept as one mirror (the share has no hard links)"
+(( archived > 0 )) && msg+="; $archived messages archived to ${archzip##*/}"
+echo "$msg"
+# the archive is safely on the NAS: empty the local folder for the next period
+if [[ -d $ARCH/pending ]]; then rm -rf "${ARCH:?}"/pending/*; fi
+status ok "$msg" "last_ok=$(date '+%Y-%m-%d %H:%M')
+count=$count"
